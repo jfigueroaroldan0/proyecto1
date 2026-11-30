@@ -1,4 +1,4 @@
-# Proyecto 1: Infraestructura como código — Modificaciones 1, 2 y 3 (Balanceo HAProxy + Almacenamiento compartido NFS + Red muy aislada con el balanceador de router)
+# Proyecto 1: Infraestructura como código - Modificaciones 1, 2 y 3 (Balanceo HAProxy + Almacenamiento compartido NFS + Red muy aislada con el balanceador de router)
 
 Escenario creado con **OpenTofu** (libvirt/KVM) y configurado con **Ansible** que pone en producción la aplicación [guestbook_php](https://github.com/josedom24/guestbook_php) (PHP + MariaDB).
 
