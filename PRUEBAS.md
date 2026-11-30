@@ -3,13 +3,14 @@
 Todas las órdenes se lanzan en mi equipo, desde el directorio `ansible/` del repositorio, con el
 escenario ya desplegado (`tofu apply` y `ansible-playbook site.yaml`).
 
-Antes de empezar guardo en `B` la IP del balanceador en la red NAT, que es la que da DHCP:
+Antes de empezar miro la IP del balanceador en la red NAT y la guardo en `B`:
 
 ```bash
-B=$(virsh domifaddr balanceador | awk '/ipv4/ {split($4,a,"/"); print a[1]}'); echo $B
+virsh domifaddr balanceador
+B=192.168.210.X
 ```
 
-* Resultado esperado: una IP de la red `192.168.210.0/24`.
+(`192.168.210.X` es la IP que sale en la primera orden).
 
 ## Modificación 1: Balanceo con HAProxy
 
@@ -22,11 +23,11 @@ que reparte las peticiones entre ellos, y la aplicación sigue funcionando aunqu
 * Orden:
 
   ```bash
-  for i in 1 2 3 4; do curl -s -o /dev/null -D - http://$B/ | grep -i "SERVERID"; done
+  for i in 1 2 3 4; do curl -sI http://$B | grep -i serverid; done
   ```
 
-* Resultado esperado: cada petición nueva (sin cookie) la atiende un backend distinto, así que la
-  cookie que pone HAProxy va alternando entre los dos:
+* Resultado esperado: la cookie que pone HAProxy va alternando entre los dos servidores web
+  (puede empezar por `web2`):
 
   ```
   set-cookie: SERVERID=web1; path=/
@@ -34,8 +35,6 @@ que reparte las peticiones entre ellos, y la aplicación sigue funcionando aunqu
   set-cookie: SERVERID=web1; path=/
   set-cookie: SERVERID=web2; path=/
   ```
-
-  (Puede empezar por `web2`; lo que importa es que se alternan).
 
 ### 1.2. Si se cae web2, la aplicación sigue funcionando
 
@@ -43,25 +42,29 @@ que reparte las peticiones entre ellos, y la aplicación sigue funcionando aunqu
 * Orden:
 
   ```bash
-  ansible web2 -b -m ansible.builtin.service -a "name=apache2 state=stopped"
+  ansible web2 -b -m service -a "name=apache2 state=stopped" | grep CHANGED
   sleep 8
-  curl -s "http://$B:8404/;csv" | grep -E "^webservers,web[12]," | cut -d, -f1,2,18
-  for i in 1 2 3 4; do curl -s -o /dev/null -D - http://$B/ | grep -iE "^HTTP|SERVERID"; done
-  ansible web2 -b -m ansible.builtin.service -a "name=apache2 state=started"
+  for i in 1 2 3 4; do curl -sI http://$B | grep -iE "^HTTP|serverid"; done
+  ansible web2 -b -m service -a "name=apache2 state=started" | grep CHANGED
   ```
 
-  (El `sleep 8` es el tiempo que tarda HAProxy en dar por caído un backend: 3 comprobaciones
-  fallidas cada 2 segundos).
+  (El `sleep 8` es lo que tarda HAProxy en dar por caído un servidor web).
 
-* Resultado esperado: HAProxy marca `web2` como caído y deja `web1` en servicio:
+* Resultado esperado: las cuatro peticiones responden bien y todas las atiende `web1`; ninguna
+  es un `503`:
 
   ```
-  webservers,web1,UP
-  webservers,web2,DOWN
+  web2 | CHANGED => {
+  HTTP/1.1 200 OK
+  set-cookie: SERVERID=web1; path=/
+  HTTP/1.1 200 OK
+  set-cookie: SERVERID=web1; path=/
+  HTTP/1.1 200 OK
+  set-cookie: SERVERID=web1; path=/
+  HTTP/1.1 200 OK
+  set-cookie: SERVERID=web1; path=/
+  web2 | CHANGED => {
   ```
-
-  Las cuatro peticiones responden `HTTP/1.1 200 OK` con `set-cookie: SERVERID=web1; path=/`;
-  ninguna es un `503`. La última orden vuelve a arrancar Apache en `web2`.
 
 ## Modificación 2: Almacenamiento compartido con NFS
 
@@ -74,17 +77,17 @@ por NFS el DocumentRoot que exporta `almacen`, así que lo que hay en `almacen` 
 * Orden:
 
   ```bash
-  ansible servidores_web -m ansible.builtin.setup -a "filter=ansible_mounts"
+  ansible servidores_web -m setup -a "filter=ansible_mounts" | grep -E "SUCCESS|device.*10.0.0.40"
   ```
 
-* Resultado esperado: en `web1` y en `web2`, entre los puntos de montaje aparece el DocumentRoot
-  como el mismo recurso NFS de `almacen` (10.0.0.40), montado en solo lectura:
+* Resultado esperado: los dos servidores web tienen montado el recurso NFS de `almacen`
+  (10.0.0.40); pueden salir en cualquier orden:
 
   ```
-  "device": "10.0.0.40:/var/www/guestbook",
-  "fstype": "nfs4",
-  "mount": "/var/www/guestbook",
-  "options": "ro,...
+  web1 | SUCCESS => {
+                  "device": "10.0.0.40:/var/www/guestbook",
+  web2 | SUCCESS => {
+                  "device": "10.0.0.40:/var/www/guestbook",
   ```
 
 ### 2.2. Un fichero que solo se crea en almacen lo sirven web1 y web2
@@ -93,17 +96,18 @@ por NFS el DocumentRoot que exporta `almacen`, así que lo que hay en `almacen` 
 * Orden:
 
   ```bash
-  ansible almacen -b -m ansible.builtin.copy -a "content='Fichero servido desde almacen por NFS' dest=/var/www/guestbook/prueba-nfs.txt"
-  curl -s -b SERVERID=web1 http://$B/prueba-nfs.txt; echo
-  curl -s -b SERVERID=web2 http://$B/prueba-nfs.txt; echo
+  ansible almacen -b -m copy -a "content='hola desde almacen' dest=/var/www/guestbook/nfs.txt" | grep CHANGED
+  curl -s -b SERVERID=web1 http://$B/nfs.txt; echo
+  curl -s -b SERVERID=web2 http://$B/nfs.txt; echo
   ```
 
-* Resultado esperado: el fichero solo se crea en `almacen`, sin tocar los servidores web. Al
-  pedirlo forzando cada backend con la cookie de HAProxy, los dos devuelven el mismo contenido:
+* Resultado esperado: el fichero solo se crea en `almacen`, pero al pedirlo a cada servidor web
+  (con la cookie de HAProxy) los dos devuelven lo mismo:
 
   ```
-  Fichero servido desde almacen por NFS
-  Fichero servido desde almacen por NFS
+  almacen | CHANGED => {
+  hola desde almacen
+  hola desde almacen
   ```
 
 ## Modificación 3: Red muy aislada con el balanceador de router (SNAT)
@@ -119,16 +123,24 @@ de router con SNAT.
 
   ```bash
   virsh net-dhcp-leases p1-red-nat
-  ansible balanceador -b --check -m ansible.posix.sysctl -a "name=net.ipv4.ip_forward value=1 sysctl_set=true"
-  ansible balanceador -b --check -m ansible.builtin.iptables -a "table=nat chain=POSTROUTING source=10.0.0.0/24 out_interface=ens3 jump=MASQUERADE"
+  ansible balanceador -b --check -m sysctl -a "name=net.ipv4.ip_forward value=1 sysctl_set=true" | grep SUCCESS
+  ansible balanceador -b --check -m iptables -a "table=nat chain=POSTROUTING source=10.0.0.0/24 out_interface=ens3 jump=MASQUERADE" | grep SUCCESS
   ```
 
-  (Con `--check` no se cambia nada: el módulo solo dice si tendría que cambiar algo).
+  (Con `--check` no se cambia nada: Ansible solo dice si tendría que cambiar algo).
 
-* Resultado esperado: en la red NAT solo hay una concesión, la del `balanceador` (con la IP de
-  `$B`); ninguna de `web1`, `web2`, `almacen` ni `bd`. Las dos órdenes de Ansible terminan en
-  `balanceador | SUCCESS` con `"changed": false`: el reenvío ya está activado y la regla de SNAT
-  de la red de datos ya existe (si faltara alguno, saldría `CHANGED`).
+* Resultado esperado: en la red NAT solo hay una concesión, la del `balanceador`. Las dos órdenes
+  de Ansible dan `SUCCESS` (no `CHANGED`), porque el reenvío ya está activado y la regla de SNAT
+  ya existe:
+
+  ```
+   Expiry Time           dirección MAC       Protocol   IP address           Hostname      ...
+  -------------------------------------------------------------------------------------------
+   ...                   ...                 ipv4       192.168.210.X/24     balanceador   ...
+
+  balanceador | SUCCESS => {
+  balanceador | SUCCESS => {
+  ```
 
 ### 3.2. Las máquinas aisladas salen a Internet a través del balanceador
 
@@ -136,10 +148,18 @@ de router con SNAT.
 * Orden:
 
   ```bash
-  ansible web1:almacen:bd -m ansible.builtin.setup -a "filter=ansible_default_ipv4"
-  ansible web1:almacen:bd -m ansible.builtin.uri -a "url=http://deb.debian.org/debian/"
+  ansible web1:almacen:bd -m setup -a "filter=ansible_default_ipv4" | grep gateway
+  ansible web1:almacen:bd -m uri -a "url=http://deb.debian.org/debian/" | grep '"status"'
   ```
 
-* Resultado esperado: en las tres máquinas la puerta de enlace es el balanceador
-  (`"gateway": "10.0.0.30"`), y desde ellas se descarga una página de Internet: la segunda orden
-  termina en `SUCCESS` con `"status": 200`.
+* Resultado esperado: las tres máquinas tienen como puerta de enlace el balanceador y descargan
+  una página de Internet:
+
+  ```
+            "gateway": "10.0.0.30",
+            "gateway": "10.0.0.30",
+            "gateway": "10.0.0.30",
+      "status": 200,
+      "status": 200,
+      "status": 200,
+  ```
